@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Boot-scoped wired WoL backup runner. Requires root, logind and dbus-monitor."""
+"""Wired WoL backup runner. Requires root, logind and dbus-monitor."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import errno
 import logging
@@ -58,9 +58,10 @@ def daily_shutdown_blocked(now):
 
 
 class Policy:
-    """Pure policy: all timers use elapsed boot time, never the adjustable clock."""
-    def __init__(self, grace):
+    """Pure policy: all timers use the boot clock, never the adjustable clock."""
+    def __init__(self, grace, started_at=0):
         self.grace = grace
+        self.started_at = started_at
         self.state = 'listening'
         self.first_packet = None
         self.last_packet = None
@@ -82,7 +83,7 @@ class Policy:
             return 'cancel'
         if not sessions_settled:
             return None
-        if self.state == 'listening' and now >= BOOT_WINDOW:
+        if self.state == 'listening' and now - self.started_at >= BOOT_WINDOW:
             self.state = 'done'
             return 'done'
         if self.state == 'grace' and now - self.first_packet >= self.grace:
@@ -266,9 +267,12 @@ def notify_ready():
             sock.sendto(b'READY=1', address)
 
 
-def start_backup(dry_run):
+def start_backup(dry_run, *, inhibit_sleep=False):
     command = ['/bin/true'] if dry_run else [BACKUP]
     LOG.info('%sStarting root backup command: %s', 'DRY RUN: would run ' if dry_run else '', BACKUP)
+    if inhibit_sleep and not dry_run:
+        command = ['systemd-inhibit', '--what=sleep', '--mode=block',
+                   '--who=wol-backup', '--why=Backup in progress', *command]
     # Inherit stdout/stderr for the journal, and avoid interactive prompts.
     return subprocess.Popen(command, stdin=subprocess.DEVNULL)
 
@@ -279,6 +283,15 @@ def request_poweroff(dry_run):
     else:
         LOG.info('Requesting systemctl poweroff (without forcing or ignoring inhibitors)')
         subprocess.run(['systemctl', '--check-inhibitors=yes', 'poweroff'],
+                       stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+
+def request_suspend(dry_run):
+    if dry_run:
+        LOG.info('DRY RUN: would request systemctl suspend')
+    else:
+        LOG.info('Requesting systemctl suspend (respecting inhibitors)')
+        subprocess.run(['systemctl', '--check-inhibitors=yes', 'suspend'],
                        stdin=subprocess.DEVNULL, check=True, timeout=30)
 
 
@@ -315,7 +328,7 @@ def drain_packets(capture, policy, test_mode, interface=None):
         if valid_magic_frame(data):
             now = uptime()
             before = policy.state
-            policy.packet(now, eligible_trigger(now, datetime.now(ZONE), test_mode))
+            policy.packet(now, eligible_trigger(now - policy.started_at, datetime.now(ZONE), test_mode))
             if before == 'listening' and policy.state == 'grace':
                 LOG.info('Matching WoL packet detected; waiting %ss for human login', policy.grace)
     # Under sustained traffic, return to the loop instead of assuming silence.
@@ -325,8 +338,14 @@ def drain_packets(capture, policy, test_mode, interface=None):
 def run(args):
     if os.geteuid() != 0:
         raise RuntimeError('Run as root (packet capture and the backup require it)')
+    started_at = uptime() if args.resume else 0
+    if args.resume and not eligible_trigger(0, datetime.now(ZONE), args.test_mode):
+        LOG.info('Resume outside the scheduled WoL window; skipping backup')
+        notify_ready()
+        return
+    claim = nullcontext() if args.resume else claim_boot(Path(args.state_dir))
     guard = LoginGuard()
-    with claim_boot(Path(args.state_dir)), socket.socket(
+    with claim, socket.socket(
             socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as capture:
         capture.bind((args.interface, 0))
         capture.setblocking(False)
@@ -334,10 +353,10 @@ def run(args):
         try:
             guard.start()
             notify_ready()
-            LOG.info('Listening on %s; mode=%s, dry-run=%s, grace=%ss, boot age=%.1fs',
+            LOG.info('Listening on %s; mode=%s, dry-run=%s, grace=%ss, boot age=%.1fs, resume=%s',
                      args.interface, 'test' if args.test_mode else 'daily', args.dry_run,
-                     30 if args.test_mode else 300, uptime())
-            policy = Policy(30 if args.test_mode else 300)
+                     30 if args.test_mode else 300, uptime(), args.resume)
+            policy = Policy(30 if args.test_mode else 300, started_at)
             backup = None
             backup_status = None
             next_scan = 0
@@ -374,7 +393,7 @@ def run(args):
                         LOG.info('Login/guard failure before backup; cancelling')
                         return
                     try:
-                        backup = start_backup(args.dry_run)
+                        backup = start_backup(args.dry_run, inhibit_sleep=args.resume)
                     except OSError:
                         LOG.exception('Backup launch failed; treating as exit status 127')
                         backup_status = 127
@@ -389,7 +408,8 @@ def run(args):
                     if guard.seen.is_set() or not guard.healthy or not guard.settled.is_set():
                         LOG.info('Login/guard changed at final shutdown check; cancelling shutdown')
                         return
-                    request_poweroff(args.dry_run)
+                    finish = request_suspend if args.resume else request_poweroff
+                    finish(args.dry_run)
                     return
                 elif action in ('cancel', 'done'):
                     LOG.info('Automation finished: %s; no shutdown requested', action)
@@ -408,6 +428,7 @@ def env_flag(name, default):
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--resume', action='store_true')
     parser.add_argument('--interface', default='enp0s31f6')
     parser.add_argument('--state-dir', default='/run/wol-backup')
     parser.add_argument('--test-mode', action=argparse.BooleanOptionalAction,

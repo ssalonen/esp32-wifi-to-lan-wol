@@ -156,7 +156,9 @@ isolated link, not cryptographic authentication.
 
 The waking packet arrives before Linux can capture it; a subsequent packet is
 the trigger. Eligibility requires a matching packet within the **first ten
-minutes of system uptime**, and during 13:00–13:10 Helsinki time. Test mode
+minutes after boot or after the resume listener starts**, and during 13:00–13:10
+Helsinki time. A systemd sleep hook queues the resume listener after suspend.
+A locked desktop session still counts as a human session and cancels the backup. Test mode
 removes only the time-of-day restriction and shortens the login grace.
 
 1. Wait **five minutes after detection** for a human login (test mode: 30 seconds).
@@ -167,7 +169,8 @@ removes only the time-of-day restriction and shortens the login grace.
 4. Any login during/after backup permanently cancels shutdown for that boot;
    an already running backup is allowed to finish.
 5. After backup exits, **including nonzero exit or failure to launch**, request
-   normal poweroff if the guards permit it. There is no backup retry.
+   normal poweroff after a cold boot or suspend after a resume, if the guards
+   permit it. There is no backup retry.
 
 The service watches logind `SessionNew` events and checks existing sessions;
 a brief login followed by logout still cancels automation. Graphical, terminal,
@@ -217,6 +220,8 @@ From this project directory on the desktop:
 sudo install -d -m 755 /usr/local/lib/wol-backup
 sudo install -m 644 linux/wol_backup.py /usr/local/lib/wol-backup/wol_backup.py
 sudo install -m 644 linux/wol-backup.service /etc/systemd/system/wol-backup.service
+sudo install -m 644 linux/wol-backup-resume.service /etc/systemd/system/wol-backup-resume.service
+sudo install -m 755 linux/wol-backup-sleep /usr/lib/systemd/system-sleep/wol-backup
 sudo install -m 644 linux/wol-backup.default /etc/default/wol-backup
 sudo systemd-analyze verify /etc/systemd/system/wol-backup.service
 sudo systemctl daemon-reload
@@ -224,7 +229,9 @@ sudo systemctl enable wol-backup.service
 ```
 
 These commands enable it for the **next boot**; they do not start it on the
-current interactive session. The service runs as root and becomes ready before
+current interactive session. The sleep hook is picked up on the next suspend
+cycle. Resume activity is logged under `wol-backup-resume.service`.
+The boot service runs as root and becomes ready before
 ordinary login services. Startup also waits for the named Ethernet device; a
 30-second startup job timeout prevents a missing NIC from delaying logins
 indefinitely. Verify your actual login units respect this ordering

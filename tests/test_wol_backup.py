@@ -27,6 +27,24 @@ def frame(payload=None, *, source=bytes.fromhex('020000007702'), port=9, fragmen
 
 
 class PacketTests(unittest.TestCase):
+    def test_resume_accepts_packet_on_an_old_boot(self):
+        policy = wb.Policy(300, started_at=86400)
+        capture = SimpleNamespace(recv=lambda _: queue.popleft() if queue else empty())
+
+        def empty():
+            raise BlockingIOError
+
+        queue = deque([frame()])
+        with patch.object(wb, 'uptime', return_value=86410):
+            self.assertTrue(wb.drain_packets(capture, policy, True))
+        self.assertEqual(policy.tick(86710), 'start_backup')
+
+    def test_suspend_respects_other_inhibitors(self):
+        with patch.object(wb.subprocess, 'run') as run:
+            wb.request_suspend(False)
+        self.assertEqual(run.call_args.args[0],
+                         ['systemctl', '--check-inhibitors=yes', 'suspend'])
+
     def test_valid_and_corrupt_frames(self):
         self.assertTrue(wb.valid_magic_frame(frame()))
         for bad in (b'', frame()[:-1], frame(payload=b'\xff' * 102),
